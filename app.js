@@ -463,7 +463,7 @@ function renderForm() {
           <label class="f">Responsable de l'action<input id="f_resp" list="dlNames" value="${esc(F.responsable)}" placeholder="Prénom"></label>
           <div class="f"><span>Frères et sœurs présents · ${F.freres.length}</span>
             <div class="chips">${F.freres.map((n, i) => `<span class="pchip">${esc(n)}<button aria-label="Retirer ${esc(n)}" data-rmf="${i}">×</button></span>`).join("")}</div>
-            <input class="inp" id="f_frere" list="dlNames" placeholder="Tape un prénom puis Entrée…" style="margin-top:8px">
+            <div style="display:flex;gap:8px;margin-top:8px"><input class="inp" id="f_frere" list="dlNames" placeholder="Tape un prénom…" enterkeyhint="done" style="flex:1"><button class="btn" id="f_frere_add" type="button">Ajouter</button></div>
             ${sugg.length ? `<div class="sugg">Déjà utilisés : ${sugg.map(n => `<button data-addf="${esc(n)}">+ ${esc(n)}</button>`).join("")}</div>` : ""}
           </div>
         </section>
@@ -505,6 +505,7 @@ function bindForm() {
   const fi = $("#f_frere");
   const addFrere = () => { const v = fi.value.trim(); if (!v) return; syncForm(); if (!F.freres.some(f => norm(f) === norm(v))) F.freres.push(names_canon(v)); rer(); setTimeout(() => $("#f_frere")?.focus(), 0); };
   fi.onkeydown = e => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); addFrere(); } };
+  $("#f_frere_add").onclick = addFrere;
   fi.onchange = () => { if (namesUsed().some(n => n === fi.value)) addFrere(); };
   $$("[data-tg]").forEach(b => b.onclick = () => { syncForm(); const v = F.invites[+b.dataset.tg]; v[b.dataset.k] = !v[b.dataset.k]; rer(); });
   $$("[data-rmi]").forEach(b => b.onclick = () => { syncForm(); F.invites.splice(+b.dataset.rmi, 1); if (!F.invites.length) F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" }); rer(); });
