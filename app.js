@@ -64,7 +64,7 @@ const isAdmin = () => role() === "admin";
 const membre = () => !!S.compte;
 const canWrite = poleId => isAdmin() || (role() === "dirigeant" && S.compte.pole_id === Number(poleId));
 const canWriteAny = () => isAdmin() || (role() === "dirigeant" && !!S.compte.pole_id);
-const canPresent = () => isAdmin();
+const canPresent = () => isAdmin() || role() === "dirigeant";
 const poleById = id => S.poles.find(p => p.id === Number(id));
 const typeById = id => S.types.find(t => t.id === Number(id));
 const campById = id => S.campagnes.find(c => c.id === Number(id));
@@ -154,6 +154,7 @@ function chrome() {
   if (isAdmin()) items.push(["admin", "Admin"]);
   $("#nav").innerHTML = items.map(([v, l]) => `<a href="#${v}" class="${S.view === v ? "on" : ""}">${l}</a>`).join("");
   $("#who").innerHTML = `<button class="iconbtn" id="themeBtn" aria-label="Apparence (couleur, mode sombre)" title="Apparence">${ICON.palette}</button>` +
+    `<button class="iconbtn show-m" id="menuTop" aria-label="Menu">${ICON.menu}</button>` +
     (canPresent() ? `<a class="btn ghost sm hide-m" href="#presentation">${ICON.play.replace('width="22" height="22"', 'width="16" height="16"')}Présenter</a>` : "") +
     (canWriteAny() ? `<a class="btn sm hide-m" href="#nouveau">+ Nouveau CR</a>` : "") +
     (S.session ? `<a class="btn ghost sm hide-m" href="#compte" title="Mon compte">${esc(initials(S.compte?.nom || S.session.user.email))}</a>` : `<a class="btn ghost sm hide-m" href="#connexion">Se connecter</a>`);
@@ -166,12 +167,13 @@ function chrome() {
     ? `<a href="#" id="menuBtn" class="${S.view === "admin" || S.view === "compte" || S.view === "cr" ? "on" : ""}">${ic}${l}</a>`
     : `<a href="#${v}" class="${cls || ""} ${S.view === v ? "on" : ""}" ${cls ? 'aria-label="Nouveau compte rendu"' : ""}>${ic}${l}</a>`).join("");
   $("#menuBtn").onclick = e => { e.preventDefault(); menuSheet(); };
+  $("#menuTop").onclick = menuSheet;
 }
 function render() {
   chrome();
   const v = S.view;
   if (S.recovery) return viewNewPassword();
-  if (v === "presentation" && !canPresent()) return membre() ? viewInfo("Le mode présentation est réservé à l'administratrice.") : viewLogin("Le mode présentation est réservé à l'administratrice.");
+  if (v === "presentation" && !canPresent()) return membre() ? viewInfo("Le mode présentation est réservé aux dirigeants et à l'administratrice.") : viewLogin("Le mode présentation est réservé aux dirigeants et à l'administratrice.");
   if (v === "presentation") { S.view = "accueil"; try { history.replaceState(null, "", "#accueil"); } catch (e) {} chrome(); viewAccueil(); return openDeck(); }
   if (["cr", "personnes"].includes(v) && !membre()) return viewLogin("Connecte-toi pour voir les comptes rendus et le suivi des personnes.");
   if (v === "nouveau" && !canWriteAny()) return membre() ? viewInfo("Seuls les dirigeants peuvent ajouter un compte rendu.", "Si tu es dirigeant(e), demande à l'administratrice de te désigner.") : viewLogin("Connecte-toi pour ajouter un compte rendu.");
@@ -773,7 +775,7 @@ function themeDialog() {
    DÉMARRAGE
    ===================================================================== */
 (async function start() {
-  const st = document.createElement("style"); st.textContent = "@media (max-width:760px){.hide-m{display:none}}"; document.head.appendChild(st);
+  const st = document.createElement("style"); st.textContent = ".show-m{display:none!important}@media (max-width:760px){.hide-m{display:none!important}.show-m{display:inline-flex!important}}"; document.head.appendChild(st);
   try { const { data } = await sb.auth.getSession(); S.session = data.session; } catch (e) {}
   sb.auth.onAuthStateChange((ev, session) => {
     if (ev === "PASSWORD_RECOVERY") { S.recovery = true; }
