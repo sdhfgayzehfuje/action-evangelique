@@ -169,6 +169,12 @@ function askSame(name, cands) {
     $$("[data-pick]").forEach(b => b.onclick = () => { closeModal(); resolve(b.dataset.pick === "new" ? name.trim().replace(/^\p{Ll}/u, c => c.toUpperCase()) : cands[+b.dataset.pick]); });
   });
 }
+// Invité : reprend la fiche existante du pôle si le nom est identique, demande si un nom ressemble
+async function checkPerson(v, poleId) {
+  v = (v || "").trim(); const pers = uniq(S.personnes.filter(p => p.pole_id === poleId).map(p => p.nom));
+  const exact = pers.find(n => norm(n) === norm(v)); if (exact) return exact;
+  const c = pers.filter(n => similar(n, v)); return c.length ? await askSame(v, c) : v.replace(/^\p{Ll}/u, x => x.toUpperCase());
+}
 async function checkName(v) { v = (v || "").trim(); if (!v) return v; const exact = namesUsed().find(n => norm(n) === norm(v)); if (exact) return exact; const c = findSimilar(v); return c.length ? await askSame(v, c) : v.replace(/^\p{Ll}/u, x => x.toUpperCase()); }
 
 /* ---------------- navigation ---------------- */
@@ -459,7 +465,6 @@ function viewForm(init) {
   F = { id: init.id || null, date_action: init.date_action || today(), type_id: init.type_id || null, type_autre: init.type_autre || "", pole_id: init.pole_id || (lockPole ? S.compte.pole_id : (S.pole !== "all" ? Number(S.pole) : S.poles[0]?.id)),
     ville: init.ville || "", lieu: init.lieu || "", theme: init.theme || "", responsable: init.responsable || "", compte_rendu: init.compte_rendu || "",
     freres: init.freres || [], invites: (init.invites && init.invites.length ? init.invites : []).map(x => ({ nom: "", converti: false, club: false, restau: false, suivi: "", ...x })) };
-  if (!F.invites.length) F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" });
   renderForm();
 }
 function renderForm() {
@@ -497,13 +502,14 @@ function renderForm() {
           </div>
         </section>
         <section class="card"><div class="sec-t">3 · Les invités · ${nInv}</div>
-          <p class="note" style="margin-top:-6px">Pour chaque invité, indique ce qui s'est passé. Un converti doit avoir quelqu'un qui le suit.</p>
+          <p class="note" style="margin-top:-6px">Tape le nom de chaque invité puis « Ajouter ». Indique ensuite ce qui s'est passé. Un converti doit avoir quelqu'un qui le suit.</p>
+          <div style="display:flex;gap:8px;margin-bottom:12px"><input class="inp" id="f_inv_new" list="dlPers" placeholder="Nom de l'invité(e)…" enterkeyhint="done" style="flex:1"><button class="btn" id="f_inv_add" type="button">Ajouter</button></div>
           ${F.invites.map((v, i) => `<div class="inv ${v.converti ? "conv" : ""}">
-            <div class="head"><input class="inp" data-inv="${i}" data-k="nom" list="dlPers" value="${esc(v.nom)}" placeholder="Nom de l'invité(e)"><button class="xbtn" data-rmi="${i}" aria-label="Retirer cet invité">×</button></div>
+            <div class="head"><b style="flex:1;font-size:15px">${esc(v.nom)}</b><button class="xbtn" data-rmi="${i}" aria-label="Retirer ${esc(v.nom)}">×</button></div>
             <div class="chips" style="margin-top:10px"><button class="toggle or ${v.converti ? "on" : ""}" data-tg="${i}" data-k="converti">${v.converti ? "✓ " : ""}Converti(e)</button><button class="toggle ${v.club ? "on" : ""}" data-tg="${i}" data-k="club">${v.club ? "✓ " : ""}Club de lecture</button><button class="toggle ${v.restau ? "on" : ""}" data-tg="${i}" data-k="restau">${v.restau ? "✓ " : ""}Restauration</button></div>
             ${v.converti ? `<label class="f" style="margin:10px 0 0;color:#8a2d0a">Suivi(e) par (obligatoire)<input data-inv="${i}" data-k="suivi" list="dlNames" value="${esc(v.suivi)}" placeholder="Prénom de la personne qui le/la suit"></label>` : ""}
           </div>`).join("")}
-          <button class="btn ghost" id="addInv" style="width:100%;border-style:dashed">+ Ajouter un invité</button>
+          ${F.invites.length ? "" : `<p class="note" style="text-align:center;margin:4px 0">Aucun invité pour l'instant.</p>`}
         </section>
         <section class="card"><div class="sec-t">4 · Compte rendu</div><label class="f" style="margin:0"><span class="hidden">Compte rendu</span><textarea id="f_cr" style="min-height:130px" placeholder="Ce qui s'est passé…">${esc(F.compte_rendu)}</textarea></label></section>
       </div>
@@ -545,9 +551,17 @@ function bindForm() {
   $("#f_resp").addEventListener("change", async e => { const v = await checkName(e.target.value); e.target.value = v; F.responsable = v; });
   $$('[data-inv][data-k="suivi"]').forEach(el => el.addEventListener("change", async () => { const v = await checkName(el.value); el.value = v; F.invites[+el.dataset.inv].suivi = v; }));
   $$("[data-tg]").forEach(b => b.onclick = () => { syncForm(); const v = F.invites[+b.dataset.tg]; v[b.dataset.k] = !v[b.dataset.k]; rer(); });
-  $$("[data-rmi]").forEach(b => b.onclick = () => { syncForm(); F.invites.splice(+b.dataset.rmi, 1); if (!F.invites.length) F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" }); rer(); });
-  $$('[data-inv][data-k="nom"]').forEach(el => el.addEventListener("input", () => { syncForm(); updateCalc(); }));
-  $("#addInv").onclick = () => { syncForm(); F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" }); rer(); setTimeout(() => { const all = $$('[data-k="nom"]'); all[all.length - 1]?.focus(); }, 0); };
+  $$("[data-rmi]").forEach(b => b.onclick = () => { syncForm(); F.invites.splice(+b.dataset.rmi, 1); rer(); });
+  const ii = $("#f_inv_new");
+  const addInv = async () => {
+    const raw = ii.value.trim(); if (!raw) return; syncForm();
+    const nom = await checkPerson(raw, Number($("#f_pole").value));
+    if (F.invites.some(x => norm(x.nom) === norm(nom))) { toast(`${nom} est déjà dans la liste`); }
+    else F.invites.push({ nom, converti: false, club: false, restau: false, suivi: "" });
+    rer(); setTimeout(() => $("#f_inv_new")?.focus(), 0);
+  };
+  $("#f_inv_add").onclick = addInv;
+  ii.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); addInv(); } };
   $("#f_date").onchange = () => { F.date_action = $("#f_date").value; $("#campNote").innerHTML = campNote(); };
   $("#f_pole").onchange = rer;
   $("#pasteBtn").onclick = pasteDialog;
@@ -598,6 +612,8 @@ function parseCR(raw) {
 async function saveForm() {
   syncForm();
   const invs = F.invites.filter(i => i.nom.trim());
+  if ($("#f_inv_new")?.value.trim()) return toast("Appuie sur « Ajouter » pour ajouter l'invité que tu as tapé");
+  if ($("#f_frere")?.value.trim()) return toast("Appuie sur « Ajouter » pour ajouter le frère ou la sœur que tu as tapé(e)");
   if (!F.date_action) return toast("Indique la date");
   if (!F.type_id) return toast("Choisis le type d'évangélisation");
   if (isAutre(F.type_id) && !F.type_autre.trim()) return toast("Précise le type d'action (champ sous « Autre »)");
