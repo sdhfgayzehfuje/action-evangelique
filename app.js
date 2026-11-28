@@ -45,6 +45,7 @@ async function del(table, col, val) { const { error } = await sb.from(table).del
 function errMsg(e) {
   const m = (e && (e.message || e.details)) || String(e);
   if (/converti_doit_etre_suivi/.test(m)) return "Indique qui suit chaque converti.";
+  if (/type_autre|noms_masques|fusionner_nom/.test(m)) return "Lance d'abord le script SQL n°5 (5_noms.sql) dans Supabase.";
   if (/row-level security|permission|policy/i.test(m)) return "Tu n'as pas le droit de modifier ce pôle.";
   if (/Invalid login credentials/i.test(m)) return "Email ou mot de passe incorrect.";
   if (/already registered/i.test(m)) return "Un compte existe déjà avec cet email : connecte-toi.";
@@ -56,7 +57,7 @@ function errMsg(e) {
 /* ---------------- état ---------------- */
 const S = {
   poles: [], campagnes: [], types: [], stats: [], parcours: [],
-  actions: [], presents: [], personnes: [], invitations: [], compte: null, comptes: [], session: null,
+  actions: [], presents: [], personnes: [], invitations: [], masques: [], compte: null, comptes: [], session: null,
   view: "accueil", periode: null, pole: "all", q: "", typeF: "all", listF: "convertis", annee: null, recovery: false
 };
 const role = () => S.compte?.role || null;
@@ -68,18 +69,21 @@ const canPresent = () => isAdmin() || role() === "dirigeant";
 const poleById = id => S.poles.find(p => p.id === Number(id));
 const typeById = id => S.types.find(t => t.id === Number(id));
 const campById = id => S.campagnes.find(c => c.id === Number(id));
+const isAutre = id => /^autre/i.test(typeById(id)?.nom || "");
+const typeLabel = a => (a.type_autre && isAutre(a.type_id)) ? a.type_autre : (typeById(a.type_id)?.nom || "Action");
 const poleColor = id => poleById(id)?.couleur || "#8790b5";
 const campForDate = d => S.campagnes.find(c => d >= c.date_debut && d <= c.date_fin);
 
 async function loadAll() {
   [S.poles, S.campagnes, S.types, S.stats, S.parcours] = await Promise.all([q("poles"), q("campagnes"), q("types_evangelisation"), q("stats_actions"), q("stats_parcours")]);
   S.poles.sort((a, b) => a.id - b.id); S.types.sort((a, b) => a.ordre - b.ordre); S.campagnes.sort((a, b) => a.date_debut.localeCompare(b.date_debut));
-  S.actions = []; S.presents = []; S.personnes = []; S.invitations = []; S.compte = null; S.comptes = [];
+  S.actions = []; S.presents = []; S.personnes = []; S.invitations = []; S.masques = []; S.compte = null; S.comptes = [];
   if (S.session) {
     const { data } = await sb.from("comptes").select("*").eq("id", S.session.user.id);
     S.compte = data && data[0] ? data[0] : null;
     if (S.compte) {
       [S.actions, S.presents, S.personnes, S.invitations] = await Promise.all([q("actions"), q("presents"), q("personnes"), q("invitations")]);
+      try { S.masques = await q("noms_masques"); } catch (e) { S.masques = []; }
       if (isAdmin()) S.comptes = await q("comptes");
     }
   }
@@ -141,7 +145,31 @@ function cityRows(rows) {
   rows.forEach(r => { const k = norm(r.ville) || "—"; const o = m.get(k) || { ville: r.ville || "Non précisée", rows: [] }; o.rows.push(r); m.set(k, o); });
   return [...m.values()].map(o => ({ ville: o.ville, ...actStats(o.rows) })).sort((a, b) => b.n - a.n);
 }
-const namesUsed = () => uniq([...S.presents.map(p => p.nom), ...S.actions.map(a => a.responsable), ...S.personnes.map(p => p.suivi_par)]).sort((a, b) => a.localeCompare(b));
+const rawNames = () => [...S.presents.map(p => p.nom), ...S.actions.map(a => a.responsable), ...S.personnes.map(p => p.suivi_par)].filter(n => n && String(n).trim());
+const isMasque = n => S.masques.some(m => m.nom_norm === norm(n));
+function typeCounts(rows) { const m = new Map(); rows.forEach(r => { const l = typeLabel(r); const k = norm(l); const o = m.get(k) || [l, 0]; o[1]++; m.set(k, o); }); return [...m.values()].sort((x, y) => y[1] - x[1]); }
+const namesUsed = () => uniq(rawNames()).filter(n => !isMasque(n)).sort((a, b) => a.localeCompare(b));
+function lev(a, b) { const m = a.length, n = b.length, d = Array.from({ length: m + 1 }, (_, i) => [i]); for (let j = 1; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[m][n]; }
+// Deux écritures désignent-elles probablement la même personne ? (Gilles / gilles / Gilles Cabrel / Gile)
+function similar(a, b) {
+  const x = norm(a), y = norm(b); if (!x || !y) return false; if (x === y) return true;
+  const fx = x.split(" ")[0], fy = y.split(" ")[0];
+  if (fx.length >= 3 && fx === fy) return true;
+  if ((x.startsWith(y + " ") || y.startsWith(x + " ")) && Math.min(x.length, y.length) >= 3) return true;
+  return lev(x, y) <= (Math.max(x.length, y.length) >= 5 ? 2 : 1);
+}
+const findSimilar = name => namesUsed().filter(n => norm(n) !== norm(name) && similar(n, name));
+// Demande si le nom tapé est une personne déjà connue. Renvoie le nom à utiliser.
+function askSame(name, cands) {
+  return new Promise(resolve => {
+    openModal(`<h3>Même personne ?</h3><p>« <b>${esc(name)}</b> » ressemble à ${cands.length > 1 ? "des noms déjà utilisés" : "un nom déjà utilisé"}. Pour ne pas compter la même personne deux fois :</p>
+      <div class="list" style="gap:8px">${cands.map((c, i) => `<button class="btn" data-pick="${i}" style="justify-content:flex-start">Oui, c'est ${esc(c)}</button>`).join("")}
+      <button class="btn ghost" data-pick="new" style="justify-content:flex-start">Non, c'est une autre personne (garder « ${esc(name)} »)</button></div>`);
+    $$("[data-pick]").forEach(b => b.onclick = () => { closeModal(); resolve(b.dataset.pick === "new" ? name.trim().replace(/^\p{Ll}/u, c => c.toUpperCase()) : cands[+b.dataset.pick]); });
+  });
+}
+async function checkName(v) { v = (v || "").trim(); if (!v) return v; const exact = namesUsed().find(n => norm(n) === norm(v)); if (exact) return exact; const c = findSimilar(v); return c.length ? await askSame(v, c) : v.replace(/^\p{Ll}/u, x => x.toUpperCase()); }
 
 /* ---------------- navigation ---------------- */
 const VIEWS = ["accueil", "bilan", "personnes", "cr", "nouveau", "presentation", "compte", "admin", "connexion"];
@@ -239,11 +267,11 @@ function viewAccueil() {
   bindActionCards();
 }
 function actionCard(a) {
-  const pl = poleById(a.pole_id), t = typeById(a.type_id);
+  const pl = poleById(a.pole_id);
   const pres = a.responsable !== undefined ? S.presents.filter(p => p.action_id === a.id).length : a.nb_freres;
   const inv = a.responsable !== undefined ? S.invitations.filter(i => i.action_id === a.id).length : a.nb_invites;
   return `<button class="item" style="--c:${pl?.couleur || "#ccd"}" data-act="${esc(a.id)}">
-    <div class="m" style="margin-top:0"><span class="tag">${esc(t?.nom || "Action")}</span><span class="tag grey">${esc(pl?.nom || "")}${a.ville ? " · " + esc(a.ville) : ""}</span></div>
+    <div class="m" style="margin-top:0"><span class="tag">${esc(typeLabel(a))}</span><span class="tag grey">${esc(pl?.nom || "")}${a.ville ? " · " + esc(a.ville) : ""}</span></div>
     ${a.theme ? `<div class="t" style="margin-top:8px">${esc(a.theme)}</div>` : ""}
     <div class="m">${fmtD(a.date_action)} · ${nf(pres + inv)} participants · ${nf(inv)} invité${inv > 1 ? "s" : ""}</div>
     ${a.responsable ? `<div class="resp">Responsable : <b style="color:var(--ink)">${esc(a.responsable)}</b> · ${pres} frère${pres > 1 ? "s" : ""} présent${pres > 1 ? "s" : ""}</div>` : ""}
@@ -257,7 +285,7 @@ function bindActionCards() { $$("[data-act]").forEach(el => el.onclick = () => {
 function viewBilan() {
   const rows = statsF(), a = actStats(rows), p = parcoursStats();
   const allRows = statsF("all");
-  const types = S.types.map(t => [t.nom, rows.filter(r => r.type_id === t.id).length]).filter(x => x[1]).sort((x, y) => y[1] - x[1]);
+  const types = typeCounts(rows);
   const tmax = Math.max(1, ...types.map(x => x[1]));
   const poles = S.pole === "all" ? S.poles : S.poles.filter(x => x.id === Number(S.pole));
   const partMax = Math.max(1, ...S.poles.map(pl => allRows.filter(r => r.pole_id === pl.id).length));
@@ -349,7 +377,7 @@ function personDetail(p) {
   openModal(`<h3>${esc(p.nom)}</h3>
     <div class="kv"><div>Pôle</div><div>${esc(poleById(p.pole_id)?.nom || "")}</div><div>Ville</div><div>${esc(p.ville || "—")}</div><div>Rencontré(e) le</div><div>${fmtDL(p.premier_contact)}</div><div>Suivi(e) par</div><div>${esc(p.suivi_par || "—")}</div></div>
     <div class="m chips" style="margin-bottom:14px">${stepTags(p)}</div>
-    ${hist.length ? `<div class="f"><span>Présent(e) aux actions</span><div class="chips">${hist.map(({ i, a }) => `<span class="tag grey">${fmtD(a.date_action)} · ${esc(typeById(a.type_id)?.nom || "")}${i.converti ? " · converti(e)" : ""}${i.club_lecture ? " · club" : ""}${i.restauration ? " · restauration" : ""}</span>`).join("")}</div></div>` : ""}
+    ${hist.length ? `<div class="f"><span>Présent(e) aux actions</span><div class="chips">${hist.map(({ i, a }) => `<span class="tag grey">${fmtD(a.date_action)} · ${esc(typeLabel(a))}${i.converti ? " · converti(e)" : ""}${i.club_lecture ? " · club" : ""}${i.restauration ? " · restauration" : ""}</span>`).join("")}</div></div>` : ""}
     ${p.notes ? `<div class="f"><span>Notes</span><div class="pre">${esc(p.notes)}</div></div>` : ""}
     ${p.modifie_par ? `<p class="note">Dernière modification par ${esc(p.modifie_par)}${p.modifie_le ? " le " + fmtDL(p.modifie_le) : ""}</p>` : ""}
     <div class="row" style="gap:8px;margin-top:10px">${w ? `<button class="btn" id="edit">Modifier</button><button class="btn ghost" id="delp">Supprimer</button>` : ""}<button class="btn ghost" id="close" style="margin-left:auto">Fermer</button></div>`);
@@ -398,8 +426,8 @@ function viewCR() {
 function actionDetail(a) {
   const w = canWrite(a.pole_id), pres = S.presents.filter(p => p.action_id === a.id);
   const invs = S.invitations.filter(i => i.action_id === a.id).map(i => ({ i, p: S.personnes.find(p => p.id === i.personne_id) })).filter(x => x.p);
-  openModal(`<h3>${esc(a.theme || typeById(a.type_id)?.nom || "Compte rendu")}</h3>
-    <div class="kv"><div>Type</div><div>${esc(typeById(a.type_id)?.nom || "—")}</div><div>Date</div><div>${fmtDL(a.date_action)}</div><div>Pôle</div><div>${esc(poleById(a.pole_id)?.nom || "")}</div>
+  openModal(`<h3>${esc(a.theme || typeLabel(a))}</h3>
+    <div class="kv"><div>Type</div><div>${esc(typeLabel(a))}</div><div>Date</div><div>${fmtDL(a.date_action)}</div><div>Pôle</div><div>${esc(poleById(a.pole_id)?.nom || "")}</div>
       <div>Ville · lieu</div><div>${esc([a.ville, a.lieu].filter(Boolean).join(" · ") || "—")}</div><div>Campagne</div><div>${esc(campById(a.campagne_id)?.nom || "Hors campagne")}</div><div>Responsable</div><div><b>${esc(a.responsable)}</b></div></div>
     <div class="f"><span>Frères et sœurs présents (${pres.length})</span><div class="chips">${pres.map(p => `<span class="tag grey">${esc(p.nom)}</span>`).join("") || "—"}</div></div>
     <div class="f"><span>Invités (${invs.length})</span><div class="list" style="gap:6px">${invs.map(({ i, p }) => `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:14px"><b>${esc(p.nom)}</b>${i.converti ? `<span class="tag or">converti(e) · suivi(e) par ${esc(p.suivi_par || "?")}</span>` : ""}${i.club_lecture ? `<span class="tag">club de lecture</span>` : ""}${i.restauration ? `<span class="tag ok">restauration</span>` : ""}</div>`).join("") || "—"}</div></div>
@@ -413,7 +441,7 @@ function actionDetail(a) {
   }
 }
 function formFromAction(a) {
-  return { id: a.id, date_action: a.date_action, type_id: a.type_id, pole_id: a.pole_id, campagne_id: a.campagne_id, ville: a.ville, lieu: a.lieu, theme: a.theme, responsable: a.responsable, compte_rendu: a.compte_rendu,
+  return { id: a.id, date_action: a.date_action, type_id: a.type_id, type_autre: a.type_autre || "", pole_id: a.pole_id, campagne_id: a.campagne_id, ville: a.ville, lieu: a.lieu, theme: a.theme, responsable: a.responsable, compte_rendu: a.compte_rendu,
     freres: S.presents.filter(p => p.action_id === a.id).map(p => p.nom),
     invites: S.invitations.filter(i => i.action_id === a.id).map(i => { const p = S.personnes.find(x => x.id === i.personne_id) || {}; return { nom: p.nom || "", converti: i.converti, club: i.club_lecture, restau: i.restauration, suivi: p.suivi_par || "" }; }) };
 }
@@ -428,7 +456,7 @@ function confirmBtn(b, fn) { b.onclick = () => { if (b.dataset.c) return fn(); b
 let F = null;
 function viewForm(init) {
   const lockPole = !isAdmin();
-  F = { id: init.id || null, date_action: init.date_action || today(), type_id: init.type_id || null, pole_id: init.pole_id || (lockPole ? S.compte.pole_id : (S.pole !== "all" ? Number(S.pole) : S.poles[0]?.id)),
+  F = { id: init.id || null, date_action: init.date_action || today(), type_id: init.type_id || null, type_autre: init.type_autre || "", pole_id: init.pole_id || (lockPole ? S.compte.pole_id : (S.pole !== "all" ? Number(S.pole) : S.poles[0]?.id)),
     ville: init.ville || "", lieu: init.lieu || "", theme: init.theme || "", responsable: init.responsable || "", compte_rendu: init.compte_rendu || "",
     freres: init.freres || [], invites: (init.invites && init.invites.length ? init.invites : []).map(x => ({ nom: "", converti: false, club: false, restau: false, suivi: "", ...x })) };
   if (!F.invites.length) F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" });
@@ -449,7 +477,8 @@ function renderForm() {
     <div class="row" style="align-items:flex-start">
       <div class="stack" style="flex:999 1 560px">
         <section class="card"><div class="sec-t">1 · L'action</div>
-          <div class="f"><span>Type d'évangélisation</span><div class="chips">${S.types.map(t => `<button class="chip blue ${F.type_id === t.id ? "on" : ""}" data-type="${t.id}">${esc(t.nom)}</button>`).join("")}</div></div>
+          <div class="f"><span>Type d'évangélisation</span><div class="chips">${S.types.map(t => `<button class="chip blue ${F.type_id === t.id ? "on" : ""}" data-type="${t.id}">${esc(t.nom)}</button>`).join("")}</div>
+            ${isAutre(F.type_id) ? `<datalist id="dlTypes">${uniq(S.actions.map(a => a.type_autre)).map(n => `<option value="${esc(n)}">`).join("")}</datalist><input class="inp" id="f_type_autre" list="dlTypes" value="${esc(F.type_autre)}" placeholder="Précise le type (ex. Concert, Visite à l'hôpital…)" style="margin-top:8px">` : ""}</div>
           <div class="grid2">
             <label class="f">Date<input type="date" id="f_date" value="${esc(F.date_action)}"></label>
             <label class="f">Pôle<select id="f_pole" ${lockPole ? "disabled" : ""}>${S.poles.map(p => `<option value="${p.id}" ${Number(F.pole_id) === p.id ? "selected" : ""}>${esc(p.nom)}</option>`).join("")}</select></label>
@@ -464,7 +493,7 @@ function renderForm() {
           <div class="f"><span>Frères et sœurs présents · ${F.freres.length}</span>
             <div class="chips">${F.freres.map((n, i) => `<span class="pchip">${esc(n)}<button aria-label="Retirer ${esc(n)}" data-rmf="${i}">×</button></span>`).join("")}</div>
             <div style="display:flex;gap:8px;margin-top:8px"><input class="inp" id="f_frere" list="dlNames" placeholder="Tape un prénom…" enterkeyhint="done" style="flex:1"><button class="btn" id="f_frere_add" type="button">Ajouter</button></div>
-            ${sugg.length ? `<div class="sugg">Déjà utilisés : ${sugg.map(n => `<button data-addf="${esc(n)}">+ ${esc(n)}</button>`).join("")}</div>` : ""}
+            ${sugg.length ? `<div class="sugg">Déjà utilisés : ${sugg.map(n => `<span style="display:inline-flex;gap:2px"><button data-addf="${esc(n)}">+ ${esc(n)}</button>${canWriteAny() ? `<button data-hide="${esc(n)}" aria-label="Ne plus proposer ${esc(n)}" title="Ne plus proposer ce nom" style="padding:0 8px;color:var(--muted)">×</button>` : ""}</span>`).join("")}</div>` : ""}
           </div>
         </section>
         <section class="card"><div class="sec-t">3 · Les invités · ${nInv}</div>
@@ -480,36 +509,44 @@ function renderForm() {
       </div>
       <aside class="stack" style="flex:1 1 260px;position:sticky;top:84px">
         <div class="calc"><div class="k">CALCULÉ AUTOMATIQUEMENT</div>
-          <div class="r"><span>Participants</span><b>${F.freres.length + nInv}</b></div><div class="note" style="color:#aab4e8">${F.freres.length} frères + ${nInv} invités</div>
-          <div class="r"><span>Conversions</span><b style="color:var(--peach)">${nConv}</b></div>
-          <div class="r"><span>Clubs de lecture</span><b>${F.invites.filter(i => i.nom.trim() && i.club).length}</b></div>
-          <div class="r"><span>Restaurations</span><b>${F.invites.filter(i => i.nom.trim() && i.restau).length}</b></div></div>
+          <div class="r"><span>Participants</span><b id="c_part">${F.freres.length + nInv}</b></div><div class="note" style="color:#aab4e8" id="c_det">${F.freres.length} frères + ${nInv} invités</div>
+          <div class="r"><span>Conversions</span><b style="color:var(--peach)" id="c_conv">${nConv}</b></div>
+          <div class="r"><span>Clubs de lecture</span><b id="c_club">${F.invites.filter(i => i.nom.trim() && i.club).length}</b></div>
+          <div class="r"><span>Restaurations</span><b id="c_rest">${F.invites.filter(i => i.nom.trim() && i.restau).length}</b></div></div>
         <button class="btn" id="save" style="min-height:54px;font-size:16px">${F.id ? "Enregistrer les modifications" : "Enregistrer le compte rendu"}</button>
         <p class="note">Les baptêmes et les ajouts à l'église s'enregistrent plus tard, sur la fiche de la personne (Suivi des personnes).</p>
       </aside>
     </div>`;
   bindForm();
 }
+function updateCalc() {
+  const inv = F.invites.filter(i => i.nom.trim()), set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set("#c_part", F.freres.length + inv.length); set("#c_det", `${F.freres.length} frères + ${inv.length} invités`);
+  set("#c_conv", inv.filter(i => i.converti).length); set("#c_club", inv.filter(i => i.club).length); set("#c_rest", inv.filter(i => i.restau).length);
+}
 function campNote() { const c = campForDate(F.date_action); return c ? `Cette action compte pour : <b>${esc(c.nom)}</b>` : "Cette action est hors campagne (elle compte dans le bilan de l'année)."; }
 function syncForm() {
   if (!$("#f_date")) return;
   F.date_action = $("#f_date").value; F.pole_id = Number($("#f_pole").value); F.ville = $("#f_ville").value; F.lieu = $("#f_lieu").value; F.theme = $("#f_theme").value;
-  F.responsable = $("#f_resp").value; F.compte_rendu = $("#f_cr").value;
+  F.responsable = $("#f_resp").value; F.compte_rendu = $("#f_cr").value; if ($("#f_type_autre")) F.type_autre = $("#f_type_autre").value;
   $$("[data-inv]").forEach(el => { F.invites[+el.dataset.inv][el.dataset.k] = el.value; });
 }
 function bindForm() {
   const rer = () => { syncForm(); const y = window.scrollY; renderForm(); window.scrollTo(0, y); };
-  $$("[data-type]").forEach(b => b.onclick = () => { F.type_id = Number(b.dataset.type); rer(); });
+  $$("[data-type]").forEach(b => b.onclick = () => { syncForm(); F.type_id = Number(b.dataset.type); rer(); if (isAutre(F.type_id)) setTimeout(() => $("#f_type_autre")?.focus(), 0); });
   $$("[data-rmf]").forEach(b => b.onclick = () => { syncForm(); F.freres.splice(+b.dataset.rmf, 1); rer(); });
   $$("[data-addf]").forEach(b => b.onclick = () => { syncForm(); F.freres.push(b.dataset.addf); rer(); });
   const fi = $("#f_frere");
-  const addFrere = () => { const v = fi.value.trim(); if (!v) return; syncForm(); if (!F.freres.some(f => norm(f) === norm(v))) F.freres.push(names_canon(v)); rer(); setTimeout(() => $("#f_frere")?.focus(), 0); };
+  const addFrere = async () => { const raw = fi.value.trim(); if (!raw) return; syncForm(); const v = await checkName(raw); if (!F.freres.some(f => norm(f) === norm(v))) F.freres.push(v); rer(); setTimeout(() => $("#f_frere")?.focus(), 0); };
   fi.onkeydown = e => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); addFrere(); } };
   $("#f_frere_add").onclick = addFrere;
   fi.onchange = () => { if (namesUsed().some(n => n === fi.value)) addFrere(); };
+  $$("[data-hide]").forEach(b => b.onclick = async () => { syncForm(); await masquerNom(b.dataset.hide); rer(); });
+  $("#f_resp").addEventListener("change", async e => { const v = await checkName(e.target.value); e.target.value = v; F.responsable = v; });
+  $$('[data-inv][data-k="suivi"]').forEach(el => el.addEventListener("change", async () => { const v = await checkName(el.value); el.value = v; F.invites[+el.dataset.inv].suivi = v; }));
   $$("[data-tg]").forEach(b => b.onclick = () => { syncForm(); const v = F.invites[+b.dataset.tg]; v[b.dataset.k] = !v[b.dataset.k]; rer(); });
   $$("[data-rmi]").forEach(b => b.onclick = () => { syncForm(); F.invites.splice(+b.dataset.rmi, 1); if (!F.invites.length) F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" }); rer(); });
-  $$('[data-inv][data-k="nom"]').forEach(el => el.addEventListener("change", rer));
+  $$('[data-inv][data-k="nom"]').forEach(el => el.addEventListener("input", () => { syncForm(); updateCalc(); }));
   $("#addInv").onclick = () => { syncForm(); F.invites.push({ nom: "", converti: false, club: false, restau: false, suivi: "" }); rer(); setTimeout(() => { const all = $$('[data-k="nom"]'); all[all.length - 1]?.focus(); }, 0); };
   $("#f_date").onchange = () => { F.date_action = $("#f_date").value; $("#campNote").innerHTML = campNote(); };
   $("#f_pole").onchange = rer;
@@ -563,11 +600,12 @@ async function saveForm() {
   const invs = F.invites.filter(i => i.nom.trim());
   if (!F.date_action) return toast("Indique la date");
   if (!F.type_id) return toast("Choisis le type d'évangélisation");
+  if (isAutre(F.type_id) && !F.type_autre.trim()) return toast("Précise le type d'action (champ sous « Autre »)");
   if (!F.responsable.trim()) return toast("Indique le responsable de l'action");
   if (invs.some(i => i.converti && !i.suivi.trim())) return toast("Indique qui suit chaque converti");
   const btn = $("#save"); btn.disabled = true; btn.textContent = "Enregistrement…";
   try {
-    const row = { date_action: F.date_action, type_id: F.type_id, pole_id: Number(F.pole_id), campagne_id: campForDate(F.date_action)?.id || null,
+    const row = { date_action: F.date_action, type_id: F.type_id, type_autre: isAutre(F.type_id) ? F.type_autre.trim().replace(/^\p{Ll}/u, c => c.toUpperCase()) : null, pole_id: Number(F.pole_id), campagne_id: campForDate(F.date_action)?.id || null,
       ville: names_city(F.ville), lieu: F.lieu.trim() || null, theme: F.theme.trim() || null, responsable: names_canon(F.responsable), compte_rendu: F.compte_rendu.trim() || null };
     let actionId = F.id;
     if (actionId) { await upd("actions", actionId, row); await del("presents", "action_id", actionId); await del("invitations", "action_id", actionId); }
@@ -602,7 +640,7 @@ function buildSlides() {
   slides.push(`<div class="s-wide"><h2>Fruits : ${nf(p.conversion)} conversion${p.conversion > 1 ? "s" : ""} pour ${nf(a.part)} participants</h2><div class="kpis">${kpiHTML(a, p)}</div></div>`);
   slides.push(`<div class="s-white"><div class="eyebrow">Le parcours</div><h2>De la rencontre à l'église</h2><div class="big">
     ${[["Nouvelles personnes", p.nouvelle_personne, "#1d3bd1"], ["Convertis", p.conversion, "#c2410c"], ["Baptisés", p.bapteme, "#0f7a63"], ["Ajoutés à l'église", p.ajout_eglise, "#1d3bd1"]].map(([l, n, c]) => `<div><div class="num" style="color:${c}">${nf(n)}</div><div class="l">${l}</div></div>`).join('<div style="align-self:center;font-size:30px;color:#c9cfe6">→</div>')}</div></div>`);
-  const types = S.types.map(t => [t.nom, rows.filter(r => r.type_id === t.id).length]).filter(x => x[1]).sort((x, y) => y[1] - x[1]), tmax = Math.max(1, ...types.map(x => x[1]));
+  const types = typeCounts(rows), tmax = Math.max(1, ...types.map(x => x[1]));
   if (types.length) slides.push(`<div class="s-white"><div class="eyebrow">Sur le terrain</div><h2>Les types d'évangélisation</h2>${types.map(([t, n]) => `<div class="hbar" style="font-size:clamp(14px,1.5vw,20px);grid-template-columns:minmax(160px,280px) 1fr 60px"><span>${esc(t)}</span><div class="bar" style="margin:0;height:14px"><i style="width:${n / tmax * 100}%"></i></div><span class="v">${n}</span></div>`).join("")}</div>`);
   const poles = S.poles.filter(pl => rows.some(r => r.pole_id === pl.id));
   poles.forEach((pl, i) => {
@@ -659,6 +697,7 @@ function viewAdmin() {
         <td style="text-align:left"><select class="sel" data-k="pole_id" aria-label="Pôle de ${esc(u.email)}"><option value="">—</option>${S.poles.map(p => `<option value="${p.id}" ${u.pole_id === p.id ? "selected" : ""}>${esc(p.nom)}</option>`).join("")}</select></td>
         <td><button class="btn sm" data-save="${u.id}">OK</button></td></tr>`).join("")}
     </tbody></table></div></section>
+    ${adminNoms()}
     <section class="card mt"><h2>Campagnes</h2><p class="note" style="margin-top:-6px">Les actions sont rattachées automatiquement à la campagne dont les dates les contiennent.</p>
       <div class="scroll-x"><table style="min-width:560px"><thead><tr><th>Nom</th><th style="text-align:left">Début</th><th style="text-align:left">Fin</th><th></th></tr></thead><tbody>
       ${[...S.campagnes, {}].map(c => `<tr data-c="${c.id || ""}"><td><input class="inp" data-k="nom" value="${esc(c.nom || "")}" placeholder="Nouvelle campagne…"></td><td style="text-align:left"><input class="inp" type="date" data-k="date_debut" value="${esc(c.date_debut || "")}"></td><td style="text-align:left"><input class="inp" type="date" data-k="date_fin" value="${esc(c.date_fin || "")}"></td><td><button class="btn sm" data-savec>${c.id ? "OK" : "Ajouter"}</button></td></tr>`).join("")}
@@ -669,6 +708,7 @@ function viewAdmin() {
     if (patch.role === "dirigeant" && !patch.pole_id) return toast("Choisis le pôle du dirigeant");
     try { await upd("comptes", tr.dataset.u, patch); toast("Compte mis à jour ✓"); refresh(); } catch (e) { toast(errMsg(e)); }
   });
+  bindAdminNoms();
   $$("[data-savec]").forEach(b => b.onclick = async () => {
     const tr = b.closest("tr"), row = {}; tr.querySelectorAll("[data-k]").forEach(i => row[i.dataset.k] = i.value.trim());
     if (!row.nom || !row.date_debut || !row.date_fin) return toast("Nom, début et fin sont obligatoires");
@@ -715,6 +755,42 @@ function viewLogin(msg) {
 function viewNewPassword() {
   $("#view").innerHTML = `<div class="card login"><h2>Nouveau mot de passe</h2><label class="f">Choisis un nouveau mot de passe<input id="np" type="password" autocomplete="new-password"></label><button class="btn" id="npGo" style="width:100%">Enregistrer</button></div>`;
   $("#npGo").onclick = async () => { const { error } = await sb.auth.updateUser({ password: $("#np").value }); if (error) return toast(errMsg(error)); S.recovery = false; toast("Mot de passe changé ✓"); location.hash = "#accueil"; render(); };
+}
+
+/* ---------------- noms : masquer / fusionner ---------------- */
+async function masquerNom(n) {
+  try { await ins("noms_masques", { nom_norm: norm(n), nom: n, masque_par: S.session?.user?.email || null }); S.masques.push({ nom_norm: norm(n), nom: n }); toast(`« ${n} » ne sera plus proposé`); }
+  catch (e) { toast(/noms_masques|schema cache|does not exist/i.test(e.message || "") ? "Lance d'abord le script SQL n°5 dans Supabase." : errMsg(e)); }
+}
+function nameGroups() {
+  const counts = new Map(); rawNames().forEach(n => counts.set(n, (counts.get(n) || 0) + 1));
+  const names = [...counts.keys()], parent = names.map((_, i) => i);
+  const find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
+  for (let i = 0; i < names.length; i++) for (let j = i + 1; j < names.length; j++) if (similar(names[i], names[j])) parent[find(i)] = find(j);
+  const g = new Map(); names.forEach((n, i) => { const r = find(i); g.set(r, [...(g.get(r) || []), { nom: n, n: counts.get(n) }]); });
+  return [...g.values()].map(arr => arr.sort((a, b) => b.n - a.n || b.nom.length - a.nom.length)).sort((a, b) => (b.length > 1) - (a.length > 1) || a[0].nom.localeCompare(b[0].nom));
+}
+function adminNoms() {
+  const groups = nameGroups(), dup = groups.filter(g => g.length > 1);
+  return `<section class="card mt"><h2>Noms des frères et sœurs</h2>
+    <p class="note" style="margin-top:-6px">Les noms qui se ressemblent sont regroupés. Choisis la bonne écriture puis « Fusionner » : tous les comptes rendus sont corrigés, et la personne n'est plus comptée plusieurs fois.</p>
+    ${dup.length ? dup.map((g, gi) => `<div class="inv" data-group="${gi}"><div class="chips">${g.map((x, i) => `<label class="chip" style="cursor:pointer"><input type="radio" name="grp${gi}" value="${esc(x.nom)}" ${i === 0 ? "checked" : ""}> ${esc(x.nom)} <span class="note">(${x.n})</span></label>`).join("")}</div>
+      <div class="row" style="gap:8px;margin-top:10px"><button class="btn sm" data-merge="${gi}">Fusionner sous le nom coché</button></div></div>`).join("") : `<p class="note">✓ Aucun doublon détecté.</p>`}
+    <h3 style="font-size:15px;margin:16px 0 8px">Tous les noms (${groups.length})</h3>
+    <div class="chips">${groups.map(g => g[0]).sort((a, b) => a.nom.localeCompare(b.nom)).map(x => `<span class="tag ${isMasque(x.nom) ? "off" : "grey"}" style="gap:6px">${esc(x.nom)} ${isMasque(x.nom) ? `<button class="btn ghost sm" data-unhide="${esc(x.nom)}" style="min-height:24px;padding:0 6px">Réafficher</button>` : `<button class="btn ghost sm" data-hidea="${esc(x.nom)}" style="min-height:24px;padding:0 6px" title="Ne plus proposer">Masquer</button>`}</span>`).join("")}</div>
+    </section>`;
+}
+function bindAdminNoms() {
+  const groups = nameGroups().filter(g => g.length > 1);
+  $$("[data-merge]").forEach(b => b.onclick = async () => {
+    const gi = +b.dataset.merge, target = document.querySelector(`input[name="grp${gi}"]:checked`)?.value; if (!target) return;
+    b.disabled = true; b.textContent = "Fusion…";
+    try { let n = 0; for (const x of groups[gi]) if (x.nom !== target) { const { data, error } = await sb.rpc("fusionner_nom", { ancien: x.nom, nouveau: target }); if (error) throw error; n += data || 0; }
+      toast(`Fusionné sous « ${target} » ✓ (${n} ligne${n > 1 ? "s" : ""} corrigée${n > 1 ? "s" : ""})`); refresh(); }
+    catch (e) { toast(/fusionner_nom|schema cache|does not exist/i.test(e.message || "") ? "Lance d'abord le script SQL n°5 dans Supabase." : errMsg(e)); b.disabled = false; b.textContent = "Fusionner sous le nom coché"; }
+  });
+  $$("[data-hidea]").forEach(b => b.onclick = async () => { await masquerNom(b.dataset.hidea); viewAdmin(); });
+  $$("[data-unhide]").forEach(b => b.onclick = async () => { try { await del("noms_masques", "nom_norm", norm(b.dataset.unhide)); S.masques = S.masques.filter(m => m.nom_norm !== norm(b.dataset.unhide)); toast("Nom de nouveau proposé"); viewAdmin(); } catch (e) { toast(errMsg(e)); } });
 }
 
 /* ---------------- menu du téléphone ---------------- */
