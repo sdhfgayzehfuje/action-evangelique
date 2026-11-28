@@ -29,6 +29,7 @@ const ICON = {
   list: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
   lock: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
   search: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#5d6488" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+  menu: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
   palette: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.9 1.8-1.9 0-.5-.2-.9-.5-1.3-.3-.3-.5-.8-.5-1.3 0-1 .8-1.8 1.8-1.8H17a4 4 0 0 0 4-4c0-4.2-4-7.7-9-7.7z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/></svg>',
   clip: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#1d3bd1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/></svg>'
 };
@@ -63,7 +64,7 @@ const isAdmin = () => role() === "admin";
 const membre = () => !!S.compte;
 const canWrite = poleId => isAdmin() || (role() === "dirigeant" && S.compte.pole_id === Number(poleId));
 const canWriteAny = () => isAdmin() || (role() === "dirigeant" && !!S.compte.pole_id);
-const canPresent = () => isAdmin() || role() === "dirigeant";
+const canPresent = () => isAdmin();
 const poleById = id => S.poles.find(p => p.id === Number(id));
 const typeById = id => S.types.find(t => t.id === Number(id));
 const campById = id => S.campagnes.find(c => c.id === Number(id));
@@ -153,21 +154,24 @@ function chrome() {
   if (isAdmin()) items.push(["admin", "Admin"]);
   $("#nav").innerHTML = items.map(([v, l]) => `<a href="#${v}" class="${S.view === v ? "on" : ""}">${l}</a>`).join("");
   $("#who").innerHTML = `<button class="iconbtn" id="themeBtn" aria-label="Apparence (couleur, mode sombre)" title="Apparence">${ICON.palette}</button>` +
-    (canPresent() ? `<a class="btn ghost sm" href="#presentation">${ICON.play.replace('width="22" height="22"', 'width="16" height="16"')}<span class="hide-m">Présenter</span></a>` : "") +
+    (canPresent() ? `<a class="btn ghost sm hide-m" href="#presentation">${ICON.play.replace('width="22" height="22"', 'width="16" height="16"')}Présenter</a>` : "") +
     (canWriteAny() ? `<a class="btn sm hide-m" href="#nouveau">+ Nouveau CR</a>` : "") +
-    (S.session ? `<a class="btn ghost sm" href="#compte" title="Mon compte">${esc(initials(S.compte?.nom || S.session.user.email))}</a>` : `<a class="btn ghost sm" href="#connexion">Se connecter</a>`);
+    (S.session ? `<a class="btn ghost sm hide-m" href="#compte" title="Mon compte">${esc(initials(S.compte?.nom || S.session.user.email))}</a>` : `<a class="btn ghost sm hide-m" href="#connexion">Se connecter</a>`);
   const tb = [["accueil", "Accueil", ICON.home], ["bilan", "Bilan", ICON.bilan]];
-  tb.push(canWriteAny() ? ["nouveau", "", ICON.plus, "plus"] : (membre() ? ["cr", "CR", ICON.list] : null));
+  if (canWriteAny()) tb.push(["nouveau", "", ICON.plus, "plus"]);
   tb.push(membre() ? ["personnes", "Personnes", ICON.people] : ["connexion", "Connexion", ICON.people]);
-  if (canPresent()) tb.push(["presentation", "Présenter", ICON.play]);
+  tb.push(["menu", "Menu", ICON.menu]);
   $("#themeBtn").onclick = themeDialog;
-  $("#tabbar").innerHTML = tb.filter(Boolean).map(([v, l, ic, cls]) => `<a href="#${v}" class="${cls || ""} ${S.view === v ? "on" : ""}" ${cls ? 'aria-label="Nouveau compte rendu"' : ""}>${ic}${l}</a>`).join("");
+  $("#tabbar").innerHTML = tb.map(([v, l, ic, cls]) => v === "menu"
+    ? `<a href="#" id="menuBtn" class="${S.view === "admin" || S.view === "compte" || S.view === "cr" ? "on" : ""}">${ic}${l}</a>`
+    : `<a href="#${v}" class="${cls || ""} ${S.view === v ? "on" : ""}" ${cls ? 'aria-label="Nouveau compte rendu"' : ""}>${ic}${l}</a>`).join("");
+  $("#menuBtn").onclick = e => { e.preventDefault(); menuSheet(); };
 }
 function render() {
   chrome();
   const v = S.view;
   if (S.recovery) return viewNewPassword();
-  if (v === "presentation" && !canPresent()) return membre() ? viewInfo("Le mode présentation est réservé aux dirigeants et à l'administratrice.") : viewLogin("Le mode présentation est réservé aux dirigeants et à l'administratrice.");
+  if (v === "presentation" && !canPresent()) return membre() ? viewInfo("Le mode présentation est réservé à l'administratrice.") : viewLogin("Le mode présentation est réservé à l'administratrice.");
   if (v === "presentation") { S.view = "accueil"; try { history.replaceState(null, "", "#accueil"); } catch (e) {} chrome(); viewAccueil(); return openDeck(); }
   if (["cr", "personnes"].includes(v) && !membre()) return viewLogin("Connecte-toi pour voir les comptes rendus et le suivi des personnes.");
   if (v === "nouveau" && !canWriteAny()) return membre() ? viewInfo("Seuls les dirigeants peuvent ajouter un compte rendu.", "Si tu es dirigeant(e), demande à l'administratrice de te désigner.") : viewLogin("Connecte-toi pour ajouter un compte rendu.");
@@ -708,6 +712,27 @@ function viewLogin(msg) {
 function viewNewPassword() {
   $("#view").innerHTML = `<div class="card login"><h2>Nouveau mot de passe</h2><label class="f">Choisis un nouveau mot de passe<input id="np" type="password" autocomplete="new-password"></label><button class="btn" id="npGo" style="width:100%">Enregistrer</button></div>`;
   $("#npGo").onclick = async () => { const { error } = await sb.auth.updateUser({ password: $("#np").value }); if (error) return toast(errMsg(error)); S.recovery = false; toast("Mot de passe changé ✓"); location.hash = "#accueil"; render(); };
+}
+
+/* ---------------- menu du téléphone ---------------- */
+function menuSheet() {
+  const L = [];
+  if (membre()) L.push(["#cr", "Comptes rendus", "Tous les CR, avec recherche"], ["#personnes", "Suivi des personnes", "Convertis, baptisés, ajoutés à l'église"]);
+  if (canWriteAny()) L.push(["#nouveau", "Nouveau compte rendu", "Ajouter un CR de ton pôle"]);
+  if (isAdmin()) L.push(["#admin", "Admin", "Désigner les dirigeants, gérer les campagnes"]);
+  if (canPresent()) L.push(["#presentation", "Présenter", "Diaporama plein écran"]);
+  L.push(["theme", "Apparence", "Couleur, mode clair ou sombre"]);
+  L.push(S.session ? ["#compte", "Mon compte", esc(S.session.user.email)] : ["#connexion", "Se connecter", "Ou créer un compte"]);
+  openModal(`<h3>Menu</h3><div class="list" style="gap:8px">${L.map(([h, t, d]) => `<button class="item" data-go="${h}" style="--c:var(--royal)"><div class="t">${t}</div><div class="note">${d}</div></button>`).join("")}
+    ${S.session ? `<button class="item" data-go="logout" style="--c:var(--red)"><div class="t">Se déconnecter</div></button>` : ""}</div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button class="btn ghost" id="close">Fermer</button></div>`);
+  $("#close").onclick = closeModal;
+  $$("[data-go]").forEach(b => b.onclick = async () => {
+    const g = b.dataset.go; closeModal();
+    if (g === "theme") return themeDialog();
+    if (g === "logout") { await sb.auth.signOut(); location.hash = "#accueil"; return; }
+    if (location.hash === g) render(); else location.hash = g;
+  });
 }
 
 /* =====================================================================
